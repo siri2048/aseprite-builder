@@ -92,6 +92,22 @@ jobs:
           cd build
           ninja -j 4
 
+      - name: Bundle Windows runtime DLLs
+        shell: pwsh
+        run: |
+          $opensslInclude = Select-String -LiteralPath 'build/CMakeCache.txt' -Pattern '^OPENSSL_INCLUDE_DIR:PATH=(.+)$' | Select-Object -First 1
+          if (-not $opensslInclude) { throw 'Could not locate the OpenSSL used to link Aseprite.' }
+          $opensslRoot = Split-Path -Parent $opensslInclude.Matches[0].Groups[1].Value
+          Copy-Item -LiteralPath (Join-Path $opensslRoot 'bin/libcrypto-3-x64.dll') -Destination 'build/bin'
+          $opensslLicense = Get-ChildItem -LiteralPath $opensslRoot -File | Where-Object { $_.Name -in 'LICENSE', 'LICENSE.txt', 'LICENSE.md' } | Select-Object -First 1
+          if ($opensslLicense) {
+            Copy-Item -LiteralPath $opensslLicense.FullName -Destination 'build/bin/OpenSSL-LICENSE.txt'
+          }
+
+          $crt = Get-ChildItem -LiteralPath (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (-not $crt) { throw 'Could not locate the MSVC x64 redistributable.' }
+          Get-ChildItem -LiteralPath $crt.FullName -File -Filter '*.dll' | Copy-Item -Destination 'build/bin'
+
       - name: Create Portable Package
         id: package
         shell: pwsh
@@ -102,6 +118,41 @@ jobs:
           $package = Join-Path $env:GITHUB_WORKSPACE ("Aseprite-{0}-Windows.zip" -f $env:ASEPRITE_VERSION)
           Compress-Archive -Path "build/bin/*" -DestinationPath $package
           "path=$package" >> $env:GITHUB_OUTPUT
+
+      - name: Smoke-test the Windows portable package
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PORTABLE_PACKAGE: ${{ steps.package.outputs.path }}
+        run: |
+          $smokeRoot = Join-Path $env:RUNNER_TEMP 'aseprite-portable-smoke'
+          Expand-Archive -LiteralPath $env:PORTABLE_PACKAGE -DestinationPath $smokeRoot
+          if (-not (Test-Path -LiteralPath (Join-Path $smokeRoot 'libcrypto-3-x64.dll') -PathType Leaf)) {
+            throw 'The portable archive is missing libcrypto-3-x64.dll.'
+          }
+
+          $exe = Join-Path $smokeRoot 'aseprite.exe'
+          $script = Join-Path $env:RUNNER_TEMP 'aseprite-portable-smoke.lua'
+          $png = Join-Path $env:RUNNER_TEMP 'aseprite-portable-smoke.png'
+          @'
+          local sprite = Sprite(8, 8, ColorMode.RGB)
+          local image = sprite.cels[1].image
+          local color = app.pixelColor.rgba(220, 80, 120, 255)
+          image:drawPixel(1, 1, color)
+          assert(image:getPixel(1, 1) == color)
+          sprite:saveAs(app.params["png"])
+          '@ | Set-Content -LiteralPath $script -Encoding utf8
+
+          $env:Path = (Join-Path $env:SystemRoot 'System32') + ';' + $env:SystemRoot
+          Push-Location -LiteralPath $env:RUNNER_TEMP
+          try {
+            & $exe --batch --script-param "png=$png" --script $script | Out-Host
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $png -PathType Leaf)) {
+              throw 'The portable build did not draw and export a PNG with a clean PATH.'
+            }
+          } finally {
+            Pop-Location
+          }
 
       - name: Encrypt Windows Artifact
         id: encrypt
