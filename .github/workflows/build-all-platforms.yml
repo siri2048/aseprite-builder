@@ -7,6 +7,14 @@ on:
         description: 'Aseprite version tag (leave empty for latest)'
         required: false
         default: ''
+      windows_only:
+        description: 'Build Windows only and upload its artifact'
+        type: boolean
+        default: false
+      windows_artifact_recipient:
+        description: 'Optional age public key for the Windows-only artifact'
+        type: string
+        required: false
 
 jobs:
   fetch-version:
@@ -53,15 +61,12 @@ jobs:
           git clone --recursive --depth 1 --branch ${{ needs.fetch-version.outputs.version }} https://github.com/aseprite/aseprite.git
 
       - name: Download & Extract Skia
-        shell: powershell
+        shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip" -OutFile "skia.zip" -UseBasicParsing
-          Expand-Archive -Force "skia.zip" "skia"
-          
-          # Download icudtl.dat (required for ICU support)
-          mkdir skia\out\Release-x64 -Force
-          Invoke-WebRequest -Uri "https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/icudtl.dat" -OutFile "skia/out/Release-x64/icudtl.dat" -UseBasicParsing
-          Write-Host "Skia extracted successfully with icudtl.dat"
+          $skiaTag = (Get-Content -LiteralPath "aseprite/laf/misc/skia-tag.txt" -Raw).Trim()
+          $skiaUrl = "https://github.com/aseprite/skia/releases/download/$skiaTag/Skia-Windows-Release-x64.zip"
+          Invoke-WebRequest -Uri $skiaUrl -OutFile "skia.zip" -MaximumRetryCount 3 -RetryIntervalSec 5
+          Expand-Archive -LiteralPath "skia.zip" -DestinationPath "skia" -Force
 
       - name: Initialize MSVC Environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -77,7 +82,7 @@ jobs:
             -DSKIA_DIR="$env:GITHUB_WORKSPACE\skia" `
             -DSKIA_LIBRARY_DIR="$env:GITHUB_WORKSPACE\skia\out\Release-x64" `
             -DSKIA_LIBRARY="$env:GITHUB_WORKSPACE\skia\out\Release-x64\skia.lib" `
-            -DENABLE_SCRIPTING=OFF `
+            -DENABLE_SCRIPTING=ON `
             -DENABLE_UPDATER=OFF `
             -DENABLE_TESTS=OFF `
             "$env:GITHUB_WORKSPACE\aseprite"
@@ -88,19 +93,45 @@ jobs:
           ninja -j 4
 
       - name: Create Portable Package
-        shell: powershell
+        id: package
+        shell: pwsh
+        env:
+          ASEPRITE_VERSION: ${{ needs.fetch-version.outputs.version }}
         run: |
-          cd build\bin
-          "# This file is here so Aseprite behaves as a portable program" | Out-File -FilePath "aseprite.ini" -Encoding ASCII
-          Compress-Archive -Path * -DestinationPath "$env:GITHUB_WORKSPACE\Aseprite-${{ needs.fetch-version.outputs.version }}-Windows.zip"
+          Set-Content -LiteralPath 'build/bin/aseprite.ini' -Encoding ascii -Value '# Portable Aseprite configuration'
+          $package = Join-Path $env:GITHUB_WORKSPACE ("Aseprite-{0}-Windows.zip" -f $env:ASEPRITE_VERSION)
+          Compress-Archive -Path "build/bin/*" -DestinationPath $package
+          "path=$package" >> $env:GITHUB_OUTPUT
+
+      - name: Encrypt Windows Artifact
+        id: encrypt
+        if: ${{ inputs.windows_only && inputs.windows_artifact_recipient != '' }}
+        shell: pwsh
+        env:
+          ARTIFACT_RECIPIENT: ${{ inputs.windows_artifact_recipient }}
+          PORTABLE_PACKAGE: ${{ steps.package.outputs.path }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "age-v1.4.0-windows-amd64.zip"
+          Invoke-WebRequest -Uri "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-windows-amd64.zip" -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $ageChecksum = "127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $ageChecksum) { throw "Invalid age archive checksum" }
+          $ageFolder = Join-Path $env:RUNNER_TEMP "aseprite-age"
+          Expand-Archive -LiteralPath $archive -DestinationPath $ageFolder
+          $age = Get-ChildItem -LiteralPath $ageFolder -Filter "age.exe" -Recurse -File | Select-Object -First 1 -ExpandProperty FullName
+          $encrypted = $env:PORTABLE_PACKAGE + ".age"
+          & $age -r $env:ARTIFACT_RECIPIENT -o $encrypted $env:PORTABLE_PACKAGE
+          if ($LASTEXITCODE -ne 0) { throw "Could not encrypt the Windows artifact" }
+          "path=$encrypted" >> $env:GITHUB_OUTPUT
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Aseprite-${{ needs.fetch-version.outputs.version }}-Windows
-          path: Aseprite-${{ needs.fetch-version.outputs.version }}-Windows.zip
+          path: ${{ steps.encrypt.outputs.path || steps.package.outputs.path }}
+          if-no-files-found: error
 
   build-linux:
+    if: ${{ !inputs.windows_only }}
     name: Build Linux
     needs: fetch-version
     runs-on: ubuntu-latest
@@ -124,9 +155,9 @@ jobs:
 
       - name: Download & Extract Skia
         run: |
-          wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Linux-Release-x64-libstdc++.zip
-          unzip Skia-Linux-Release-x64-libstdc++.zip -d skia
-          wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/icudtl.dat -O skia/out/Release-x64/icudtl.dat
+          skia_tag=$(tr -d '[:space:]' < aseprite/laf/misc/skia-tag.txt)
+          curl --fail --location --retry 3 --output skia.zip "https://github.com/aseprite/skia/releases/download/$skia_tag/Skia-Linux-Release-x64.zip"
+          unzip -q skia.zip -d skia
 
       - name: Configure Build
         run: |
@@ -203,6 +234,7 @@ jobs:
             Aseprite-${{ needs.fetch-version.outputs.version }}-Linux.deb
 
   build-macos-arm64:
+    if: ${{ !inputs.windows_only }}
     name: Build macOS (Apple Silicon)
     needs: fetch-version
     runs-on: macos-latest
@@ -222,9 +254,9 @@ jobs:
 
       - name: Download & Extract Skia
         run: |
-          wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-macOS-Release-arm64.zip
-          unzip Skia-macOS-Release-arm64.zip -d skia
-          wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/icudtl.dat -O skia/out/Release-arm64/icudtl.dat
+          skia_tag=$(tr -d '[:space:]' < aseprite/laf/misc/skia-tag.txt)
+          curl --fail --location --retry 3 --output skia.zip "https://github.com/aseprite/skia/releases/download/$skia_tag/Skia-macOS-Release-arm64.zip"
+          unzip -q skia.zip -d skia
 
       - name: Configure Build
         run: |
@@ -258,9 +290,10 @@ jobs:
           path: Aseprite-${{ needs.fetch-version.outputs.version }}-macOS-arm64.zip
 
   build-macos-x64:
+    if: ${{ !inputs.windows_only }}
     name: Build macOS (Intel)
     needs: fetch-version
-    runs-on: macos-13
+    runs-on: macos-15-intel
     permissions:
       contents: write
     steps:
@@ -277,9 +310,9 @@ jobs:
 
       - name: Download & Extract Skia
         run: |
-          wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-macOS-Release-x64.zip
-          unzip Skia-macOS-Release-x64.zip -d skia
-          wget https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/icudtl.dat -O skia/out/Release-x64/icudtl.dat
+          skia_tag=$(tr -d '[:space:]' < aseprite/laf/misc/skia-tag.txt)
+          curl --fail --location --retry 3 --output skia.zip "https://github.com/aseprite/skia/releases/download/$skia_tag/Skia-macOS-Release-x64.zip"
+          unzip -q skia.zip -d skia
 
       - name: Configure Build
         run: |
@@ -318,7 +351,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    if: success()
+    if: ${{ success() && !inputs.windows_only }}
     steps:
       - name: Download All Artifacts
         uses: actions/download-artifact@v4
